@@ -40,6 +40,7 @@ ICON_OFF = str(HERE / "icons" / "off.pdf")
 PMSET = "/usr/bin/pmset"
 CAFFEINATE = "/usr/bin/caffeinate"
 PFCTL = "/sbin/pfctl"
+ROUTE = "/sbin/route"
 PF_ANCHOR = "com.apple/sleep-tool"  # подъякорь: /etc/pf.conf уже подключает com.apple/*
 PF_RULES = "/etc/sleep-tool/pf.conf"
 CLAUDE_NETS = ["160.79.104.0/23", "2607:6bc0::/48"]  # сеть Anthropic, сюда смотрят claude.ai и api.anthropic.com
@@ -133,9 +134,12 @@ def save_settings(**changes):
 
 
 # --- Claude только через VPN (pf) ---------------------------------------
-# Правило файрвола: к адресам Claude можно только через utun* (VPN), через
-# Wi-Fi и кабель соединение сразу обрывается. Работает в ядре, поэтому держится,
-# даже если Sleep Tool закрыт. После перезагрузки его заново ставит приложение.
+# Правило файрвола пускает к адресам Claude только через VPN. Режимов два:
+#   «любой VPN»: через любой utun*, а через Wi-Fi и кабель нельзя;
+#   конкретный VPN (например, Happ): только пакеты с адресом его туннеля,
+#   так что ни Wi-Fi, ни второй VPN (AWG) Claude не увидят.
+# Правило живёт в ядре и держится, даже если Sleep Tool закрыт.
+# После перезагрузки его заново ставит приложение.
 
 def claude_addresses():
     nets = [ipaddress.ip_network(n) for n in CLAUDE_NETS]
@@ -153,39 +157,78 @@ def claude_addresses():
     return CLAUDE_NETS + sorted(extra)
 
 
-def pf_rules_text():
+def pf_rules_text(addr=None):
+    """addr: адрес туннеля выбранного VPN; None значит «любой VPN»."""
+    src = f" inet from {addr}" if addr else ""
     return (
-        "# Sleep Tool: Claude только через VPN\n"
+        "# Sleep Tool: Claude только через " + (f"VPN с адресом {addr}" if addr else "любой VPN") + "\n"
         f"table <claude> const {{ {', '.join(claude_addresses())} }}\n"
-        f"pass out quick on {{ {TUNNELS} }} to <claude>\n"
+        f"pass out quick on {{ {TUNNELS} }}{src} to <claude>\n"
         "block return out quick to <claude>\n"
     )
 
 
-def block_claude_on():
-    load = [PFCTL, "-a", PF_ANCHOR, "-f", PF_RULES]
-    if os.path.exists(PF_RULES) and os.path.exists(SUDOERS_FILE):
-        if subprocess.run(["/usr/bin/sudo", "-n", *load], capture_output=True).returncode == 0:
-            subprocess.run(["/usr/bin/sudo", "-n", PFCTL, "-E"], capture_output=True)  # pf мог быть выключен
-            return None
+def route_cmds(addr):
+    """Маршрут к Claude через туннель выбранного VPN, чтобы его не перехватил второй VPN."""
+    add = [[ROUTE, "-n", "add", "-net", n, "-interface", addr] for n in CLAUDE_NETS if ":" not in n]
+    delete = [[ROUTE, "-n", "delete", "-net", n] for n in CLAUDE_NETS if ":" not in n]
+    return add, delete
+
+
+def pf_load_quiet():
+    """Грузит уже лежащий файл правил без пароля. True, если вышло."""
+    if not (os.path.exists(PF_RULES) and os.path.exists(SUDOERS_FILE)):
+        return False
+    if subprocess.run(["/usr/bin/sudo", "-n", PFCTL, "-a", PF_ANCHOR, "-f", PF_RULES],
+                      capture_output=True).returncode != 0:
+        return False
+    subprocess.run(["/usr/bin/sudo", "-n", PFCTL, "-E"], capture_output=True)  # pf мог быть выключен
+    return True
+
+
+def block_claude_on(addr=None, reload_only=False):
+    text = pf_rules_text(addr)
+    try:
+        same = Path(PF_RULES).read_text() == text
+    except OSError:
+        same = False
+    if (same or reload_only) and pf_load_quiet():
+        return None
     # С паролем: заново кладём правила в файл root (без пароля его не подменить),
     # обновляем правило sudoers, если оно есть, включаем pf и грузим правила.
     with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
-        f.write(pf_rules_text())
+        f.write(text)
     try:
         cmd = (f"/bin/mkdir -p {os.path.dirname(PF_RULES)} && /usr/bin/install -m 0644 "
                f"-o root -g wheel {shlex.quote(f.name)} {PF_RULES} && ")
         if os.path.exists(SUDOERS_FILE):
-            cmd += sudoers_install_cmd() + " && "
-        cmd += f"{{ {PFCTL} -E 2>/dev/null; true; }} && {shlex.join(load)}"
-        return run_as_admin(cmd, "Sleep Tool хочет блокировать Claude, когда нет VPN.")
+            cmd += sudoers_install_cmd(addr) + " && "
+        cmd += (f"{{ {PFCTL} -E 2>/dev/null; true; }} && "
+                + shlex.join([PFCTL, "-a", PF_ANCHOR, "-f", PF_RULES]))
+        return run_as_admin(cmd, "Sleep Tool хочет пускать Claude только через VPN.")
     finally:
         os.unlink(f.name)
 
 
-def block_claude_off():
-    return run_root([[PFCTL, "-a", PF_ANCHOR, "-F", "all"]],
-                    "Sleep Tool хочет выключить блокировку Claude без VPN.")
+def block_claude_off(addr=None):
+    err = run_root([[PFCTL, "-a", PF_ANCHOR, "-F", "all"]],
+                   "Sleep Tool хочет выключить блокировку Claude без VPN.")
+    if err is None and addr:
+        for c in route_cmds(addr)[1]:  # прибитый маршрут больше не нужен
+            subprocess.run(["/usr/bin/sudo", "-n", *c], capture_output=True)
+    return err
+
+
+def pin_route(addr):
+    """Без пароля ставит маршрут к Claude через туннель addr. True, если вышло."""
+    if not os.path.exists(SUDOERS_FILE):
+        return False
+    add, delete = route_cmds(addr)
+    ok = True
+    for d, a in zip(delete, add):
+        subprocess.run(["/usr/bin/sudo", "-n", *d], capture_output=True)  # старый маршрут, если был
+        ok &= subprocess.run(["/usr/bin/sudo", "-n", *a], capture_output=True).returncode == 0
+    return ok
 
 
 def boot_id():
@@ -195,9 +238,39 @@ def boot_id():
 
 def claude_route():
     """Через какой интерфейс сейчас пошёл бы трафик к Claude."""
-    out = subprocess.run(["/sbin/route", "-n", "get", PROBE_IP], capture_output=True, text=True).stdout
+    out = subprocess.run([ROUTE, "-n", "get", PROBE_IP], capture_output=True, text=True).stdout
     m = re.search(r"interface:\s*(\S+)", out)
     return m.group(1) if m else None
+
+
+def vpn_services():
+    """VPN из настроек macOS: [(id, имя, подключён ли)]."""
+    out = subprocess.run(["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True).stdout
+    found = re.findall(r'^\*?\s*\(([^)]*)\)\s+([0-9A-F-]{36})\s+VPN \([^)]*\)\s+"([^"]*)"', out, re.M)
+    return [(sid, name, status == "Connected") for status, sid, name in found]
+
+
+def vpn_tunnel(sid):
+    """(интерфейс, адрес) туннеля подключённого VPN или None."""
+    out = subprocess.run(["/usr/sbin/scutil", "--nc", "status", sid],
+                         capture_output=True, text=True).stdout
+    if not out.startswith("Connected"):
+        return None
+    iface = re.search(r"InterfaceName : (utun\d+)", out)
+    addr = re.search(r"IPv4 : <dictionary> \{\s*Addresses : <array> \{\s*0 : (\S+)", out)
+    return (iface.group(1), addr.group(1)) if iface and addr else None
+
+
+def tunnel_interfaces():
+    """utun* с IPv4-адресом: {интерфейс: адрес}."""
+    out = subprocess.run(["/sbin/ifconfig"], capture_output=True, text=True).stdout
+    found = {}
+    for block in re.split(r"\n(?=\S)", out):
+        m = re.match(r"(utun\d+):", block)
+        a = re.search(r"\binet (\S+)", block)
+        if m and a:
+            found[m.group(1)] = a.group(1)
+    return found
 
 
 def physical_interface():
@@ -227,44 +300,68 @@ def probe(iface=None):
             return "blocked" if e.errno in (13, 65) else e.strerror  # EACCES, EHOSTUNREACH
 
 
-def run_block_test():
+def run_block_test(mode):
+    """mode: {"mode": "any"} или {"mode": "vpn", "id", "name", "addr"}."""
+    want = mode.get("name") if mode.get("mode") == "vpn" else None
+    tunnel = vpn_tunnel(mode["id"]) if want else None
+    lines, ok = [], True
+
+    def line(good, text):
+        nonlocal ok
+        ok &= good
+        lines.append(("✅ " if good else "❌ ") + text)
+
     iface = physical_interface()
-    direct = probe(iface) if iface else None
+    if iface:
+        r = probe(iface)
+        line(r != "open", f"Напрямую через {iface}: " + ("Claude доступен, блокировка не работает"
+                                                         if r == "open" else "заблокировано"))
+    for tun, addr in sorted(tunnel_interfaces().items()):
+        mine = tunnel and tun == tunnel[0]
+        r = probe(tun)
+        if want and not mine:
+            line(r != "open", f"Через другой VPN ({tun}, {addr}): "
+                 + ("Claude доступен, а не должен" if r == "open" else "заблокировано"))
+        elif r == "open" or not want:
+            lines.append(f"{'✅' if r == 'open' else 'ℹ️'} Через {want or 'VPN'} ({tun}): "
+                         + ("Claude доступен" if r == "open" else f"не открылось ({r})"))
+        else:
+            line(False, f"Через {want} ({tun}): не открылось ({r})")
+    if want and not tunnel:
+        lines.append(f"ℹ️ {want} не подключён, поэтому Claude сейчас недоступен совсем.")
     route = claude_route()
-    via = probe() if route and route.startswith("utun") else None
-    lines = []
-    if direct is None:
-        lines.append("Напрямую: не нашёл Wi-Fi или кабель, проверить нельзя.")
-    elif direct == "blocked":
-        lines.append(f"✅ Напрямую через {iface}: заблокировано. Без VPN Claude не откроется.")
-    elif direct == "open":
-        lines.append(f"❌ Напрямую через {iface}: Claude доступен. Блокировка не работает.")
-    else:
-        lines.append(f"Напрямую через {iface}: {direct}.")
-    if via is None:
-        lines.append(f"VPN сейчас нет (трафик идёт через {route or '?'}), поэтому Claude недоступен.")
-    elif via == "open":
-        lines.append(f"✅ Через VPN ({route}): Claude доступен.")
-    else:
-        lines.append(f"⚠️ Через VPN ({route}): {'заблокировано' if via == 'blocked' else via}.")
-    ok = direct == "blocked"
-    log.info("block test: direct via %s = %s, via %s = %s", iface, direct, route, via)
+    lines.append(f"Сейчас Claude идёт через {route or '?'}.")
+    log.info("block test (%s): %s", want or "any", " | ".join(lines))
     return ("Блокировка работает" if ok else "Блокировка не сработала"), "\n\n".join(lines)
 
 
 # --- правило sudoers (чтобы не спрашивать пароль) -----------------------
 
-ROOT_COMMANDS = [
-    f"{PMSET} -a disablesleep 0", f"{PMSET} -a disablesleep 1",
-    f"{PFCTL} -E", f"{PFCTL} -a {PF_ANCHOR} -f {PF_RULES}", f"{PFCTL} -a {PF_ANCHOR} -F all",
-]
+def root_commands(addr=None):
+    cmds = [
+        f"{PMSET} -a disablesleep 0", f"{PMSET} -a disablesleep 1",
+        f"{PFCTL} -E", f"{PFCTL} -a {PF_ANCHOR} -f {PF_RULES}", f"{PFCTL} -a {PF_ANCHOR} -F all",
+    ]
+    if addr:
+        add, delete = route_cmds(addr)
+        cmds += [" ".join(c) for c in add + delete]
+    return cmds
 
 
-def sudoers_install_cmd():
+def current_vpn_addr():
+    mode = load_settings().get("block") or {}
+    return mode.get("addr")
+
+
+def sudoers_install_cmd(addr="current"):
+    if addr == "current":
+        addr = current_vpn_addr()
     user = getpass.getuser()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user):
         raise ValueError(f"Странное имя пользователя: {user!r}")
-    rule = f"{user} ALL=(root) NOPASSWD: " + ", ".join(ROOT_COMMANDS)
+    if addr and not re.fullmatch(r"[0-9.]+", addr):
+        raise ValueError(f"Странный адрес VPN: {addr!r}")
+    rule = f"{user} ALL=(root) NOPASSWD: " + ", ".join(root_commands(addr))
     return (f"( t=$(/usr/bin/mktemp) && echo '{rule}' > \"$t\" "
             f"&& /usr/sbin/visudo -cqf \"$t\" "
             f"&& /usr/bin/install -m 0440 -o root -g wheel \"$t\" {SUDOERS_FILE}; "
@@ -337,8 +434,12 @@ class SleepTool(NSObject):
         self.until = None   # time.time(), когда закончится сессия на время
         self.busy = False
         self.caff = None    # процесс caffeinate, пока включено «Не гасить экран»
-        self.block = bool(load_settings().get("block_claude"))
-        self.route = None   # интерфейс до Claude: utun* значит VPN
+        settings = load_settings()
+        # Режим блокировки: None, {"mode": "any"} или {"mode": "vpn", "id", "name", "addr"}
+        self.block = settings.get("block") or ({"mode": "any"} if settings.get("block_claude") else None)
+        self.route = None   # интерфейс, через который сейчас идёт трафик к Claude
+        self.tunnel = None  # (интерфейс, адрес) выбранного VPN, если он подключён
+        self.pinned = None  # интерфейс, к которому прибит маршрут до Claude
         self.img_on = load_icon(ICON_ON)
         self.img_off = load_icon(ICON_OFF)
 
@@ -348,8 +449,8 @@ class SleepTool(NSObject):
         self.build_menu()
         if load_settings().get("keep_display_on"):
             self.set_display(True)  # галочка переживает перезапуск
-        if self.block and load_settings().get("block_boot") != boot_id():
-            self.set_block(True)    # после перезагрузки правило файрвола надо поставить заново
+        if self.block and settings.get("block_boot") != boot_id():
+            self.set_block(self.block, reboot=True)  # после перезагрузки правило надо поставить заново
         self.refresh()
 
         timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -387,7 +488,10 @@ class SleepTool(NSObject):
         self.display_item = self.add_item(menu, "Не гасить экран", "display:")
 
         menu.addItem_(NSMenuItem.separatorItem())
-        self.block_item = self.add_item(menu, "Claude только через VPN", "block:")
+        self.block_menu = NSMenu.alloc().init()
+        self.block_menu.setDelegate_(self)  # список VPN обновляется при каждом открытии
+        self.block_item = self.add_item(menu, "Claude только через VPN")
+        self.block_item.setSubmenu_(self.block_menu)
         self.vpn_item = self.add_item(menu, "")  # серая строка: идёт ли Claude через VPN
         self.test_item = self.add_item(menu, "Проверить блокировку", "testBlock:")
 
@@ -407,10 +511,7 @@ class SleepTool(NSObject):
             self.caff = None
             save_settings(keep_display_on=False)
         if self.block:
-            route = claude_route()
-            if route != self.route:
-                log.info("claude route: %s -> %s", self.route, route)
-                self.route = route
+            self.watch_vpn()
         state = sleep_disabled()
         if not state:
             self.until = None  # сон разрешили (в том числе из терминала): сессия на время закончилась
@@ -433,18 +534,20 @@ class SleepTool(NSObject):
         self.status_item.setTitle_(status)
         self.toggle_item.setTitle_("Разрешить сон" if self.state else "Запретить сон")
         self.display_item.setState_(1 if self.caff else 0)
-        self.block_item.setState_(1 if self.block else 0)
-        self.vpn_item.setHidden_(not self.block)
-        self.test_item.setHidden_(not self.block)
-        if self.route and self.route.startswith("utun"):
-            self.vpn_item.setTitle_(f"Claude идёт через VPN ({self.route})")
-        else:
-            self.vpn_item.setTitle_("Нет VPN: Claude заблокирован")
+        b = self.block or {}
+        self.block_item.setTitle_("Claude только через " + (
+            b["name"] if b.get("mode") == "vpn" else "VPN"))
+        self.block_item.setState_(1 if b else 0)
+        self.vpn_item.setHidden_(not b)
+        self.test_item.setHidden_(not b)
+        self.vpn_item.setTitle_(self.vpn_status())
         self.login_item.setState_(1 if login_item_enabled() else 0)
         self.nopass_item.setState_(1 if os.path.exists(SUDOERS_FILE) else 0)
 
-    def menuNeedsUpdate_(self, _menu):
-        if not self.busy:
+    def menuNeedsUpdate_(self, menu):
+        if menu is self.block_menu:
+            self.fill_block_menu()
+        elif not self.busy:
             self.refresh()
 
     def tick_(self, _timer):
@@ -516,19 +619,91 @@ class SleepTool(NSObject):
     # Claude только через VPN
 
     @objc.python_method
-    def set_block(self, on):
-        err = block_claude_on() if on else block_claude_off()
-        log.info("block claude=%s -> %s", on, err or "ok")
-        if err is None:
-            self.block = on
-            self.route = claude_route() if on else None
-            save_settings(block_claude=on, block_boot=boot_id() if on else None)
-        elif err != CANCELLED:
-            self.alert("Не получилось " + ("включить" if on else "выключить") + " блокировку", err)
+    def watch_vpn(self):
+        b = self.block
+        self.tunnel = vpn_tunnel(b["id"]) if b.get("mode") == "vpn" else None
+        route = claude_route()
+        if self.tunnel and self.tunnel[1] == b["addr"] and route != self.tunnel[0] \
+                and self.pinned != self.tunnel[0]:
+            # Claude пошёл мимо выбранного VPN (например, через AWG): прибиваем маршрут к нему.
+            self.pinned = self.tunnel[0]
+            log.info("pin claude route to %s (%s): %s", *self.tunnel, pin_route(b["addr"]))
+            route = claude_route()
+        if not self.tunnel:
+            self.pinned = None  # VPN отключился: при следующем подключении прибьём снова
+        if route != self.route:
+            log.info("claude route: %s -> %s", self.route, route)
+            self.route = route
 
-    def block_(self, _sender):
-        self.set_block(not self.block)
+    @objc.python_method
+    def vpn_status(self):
+        b = self.block or {}
+        if b.get("mode") != "vpn":
+            if self.route and self.route.startswith("utun"):
+                return f"Claude идёт через VPN ({self.route})"
+            return "Нет VPN: Claude заблокирован"
+        name = b["name"]
+        if not self.tunnel:
+            return f"{name} не подключён: Claude заблокирован"
+        if self.tunnel[1] != b["addr"]:
+            return f"У {name} сменился адрес: выбери его заново"
+        if self.route == self.tunnel[0]:
+            return f"Claude идёт через {name} ({self.route})"
+        return f"Claude идёт мимо {name} ({self.route}): заблокирован"
+
+    @objc.python_method
+    def fill_block_menu(self):
+        m = self.block_menu
+        m.removeAllItems()
+        b = self.block or {}
+        off = self.add_item(m, "Не блокировать", "chooseBlock:")
+        off.setRepresentedObject_("off")
+        off.setState_(0 if b else 1)
+        anyv = self.add_item(m, "Любой VPN", "chooseBlock:")
+        anyv.setRepresentedObject_("any")
+        anyv.setState_(1 if b.get("mode") == "any" else 0)
+        m.addItem_(NSMenuItem.separatorItem())
+        for sid, name, connected in vpn_services():
+            it = self.add_item(m, name if connected else f"{name} (не подключён)", "chooseBlock:")
+            it.setRepresentedObject_(sid)
+            it.setState_(1 if b.get("id") == sid else 0)
+
+    def chooseBlock_(self, sender):
+        choice = sender.representedObject()
+        if choice == "off":
+            mode = None
+        elif choice == "any":
+            mode = {"mode": "any"}
+        else:
+            name = next((n for sid, n, _ in vpn_services() if sid == choice), choice)
+            tunnel = vpn_tunnel(choice)
+            if not tunnel:
+                self.alert(f"{name} не подключён",
+                           f"Подключи {name} и выбери его снова: Sleep Tool запомнит адрес его туннеля.")
+                return
+            mode = {"mode": "vpn", "id": choice, "name": name, "addr": tunnel[1]}
+        self.set_block(mode)
         self.update_menu()
+
+    @objc.python_method
+    def set_block(self, mode, reboot=False):
+        old = self.block if not reboot else None
+        if mode:
+            err = block_claude_on(mode.get("addr"), reload_only=reboot)
+        else:
+            err = block_claude_off((old or {}).get("addr"))
+        log.info("block claude=%s -> %s", mode, err or "ok")
+        if err is None:
+            if old and old.get("addr") and old.get("addr") != (mode or {}).get("addr"):
+                for c in route_cmds(old["addr"])[1]:
+                    subprocess.run(["/usr/bin/sudo", "-n", *c], capture_output=True)
+            self.block = mode
+            self.pinned = None
+            save_settings(block=mode, block_claude=None, block_boot=boot_id() if mode else None)
+            if mode:
+                self.watch_vpn()
+        elif err != CANCELLED:
+            self.alert("Не получилось " + ("включить" if mode else "выключить") + " блокировку", err)
 
     def testBlock_(self, _sender):
         if self.test_item.title() == "Проверяю…":
@@ -536,7 +711,7 @@ class SleepTool(NSObject):
         self.test_item.setTitle_("Проверяю…")
 
         def work():
-            result = run_block_test()
+            result = run_block_test(self.block or {})
             AppHelper.callAfter(self.test_done, *result)
 
         threading.Thread(target=work, daemon=True).start()

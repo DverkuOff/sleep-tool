@@ -3,14 +3,18 @@
 
 import fcntl
 import getpass
+import ipaddress
 import json
 import logging
 import math
 import os
 import plistlib
 import re
+import shlex
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -35,6 +39,14 @@ ICON_OFF = str(HERE / "icons" / "off.pdf")
 
 PMSET = "/usr/bin/pmset"
 CAFFEINATE = "/usr/bin/caffeinate"
+PFCTL = "/sbin/pfctl"
+PF_ANCHOR = "com.apple/sleep-tool"  # подъякорь: /etc/pf.conf уже подключает com.apple/*
+PF_RULES = "/etc/sleep-tool/pf.conf"
+CLAUDE_NETS = ["160.79.104.0/23", "2607:6bc0::/48"]  # сеть Anthropic, сюда смотрят claude.ai и api.anthropic.com
+CLAUDE_HOSTS = ["claude.ai", "api.anthropic.com", "anthropic.com", "claude.com"]
+PROBE_IP = "160.79.104.10"  # claude.ai и api.anthropic.com
+TUNNELS = " ".join(f"utun{i}" for i in range(64))  # VPN на macOS ходят через utun*
+IP_BOUND_IF = 25  # опция сокета macOS: отправлять только через этот интерфейс
 SUDOERS_FILE = "/etc/sudoers.d/sleep-tool"
 LABEL = "com.chill.sleep-tool"
 AGENT_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
@@ -80,15 +92,21 @@ def run_as_admin(shell_cmd: str, prompt: str):
     return r.stderr.strip() or "osascript завершился с ошибкой"
 
 
-def set_sleep_disabled(on: bool):
-    cmd = [PMSET, "-a", "disablesleep", "1" if on else "0"]
-    # Если правило sudoers стоит, обходимся без пароля.
+def run_root(cmds, prompt):
+    """Команды от root: без пароля через правило sudoers, иначе через окно пароля."""
+    prefix = ""
     if os.path.exists(SUDOERS_FILE):
-        r = subprocess.run(["/usr/bin/sudo", "-n", *cmd], capture_output=True, text=True)
-        if r.returncode == 0:
+        if all(subprocess.run(["/usr/bin/sudo", "-n", *c], capture_output=True).returncode == 0
+               for c in cmds):
             return None
+        prefix = sudoers_install_cmd() + " && "  # правило из старой версии: обновим заодно
+    return run_as_admin(prefix + " && ".join(shlex.join(c) for c in cmds), prompt)
+
+
+def set_sleep_disabled(on: bool):
     action = "запретить" if on else "разрешить"
-    return run_as_admin(" ".join(cmd), f"Sleep Tool хочет {action} сон Mac.")
+    return run_root([[PMSET, "-a", "disablesleep", "1" if on else "0"]],
+                    f"Sleep Tool хочет {action} сон Mac.")
 
 
 # --- caffeinate -di: экран не гаснет ------------------------------------
@@ -114,17 +132,150 @@ def save_settings(**changes):
     SETTINGS_FILE.write_text(json.dumps(data, indent=2))
 
 
+# --- Claude только через VPN (pf) ---------------------------------------
+# Правило файрвола: к адресам Claude можно только через utun* (VPN), через
+# Wi-Fi и кабель соединение сразу обрывается. Работает в ядре, поэтому держится,
+# даже если Sleep Tool закрыт. После перезагрузки его заново ставит приложение.
+
+def claude_addresses():
+    nets = [ipaddress.ip_network(n) for n in CLAUDE_NETS]
+    extra = set()
+    for host in CLAUDE_HOSTS:  # на случай, если Anthropic добавит адреса вне своей сети
+        try:
+            infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        except OSError:
+            continue
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+            # 198.18.x.x и прочие частные: подставные адреса VPN в режиме fake-ip
+            if ip.is_global and not any(ip in n for n in nets):
+                extra.add(str(ip))
+    return CLAUDE_NETS + sorted(extra)
+
+
+def pf_rules_text():
+    return (
+        "# Sleep Tool: Claude только через VPN\n"
+        f"table <claude> const {{ {', '.join(claude_addresses())} }}\n"
+        f"pass out quick on {{ {TUNNELS} }} to <claude>\n"
+        "block return out quick to <claude>\n"
+    )
+
+
+def block_claude_on():
+    load = [PFCTL, "-a", PF_ANCHOR, "-f", PF_RULES]
+    if os.path.exists(PF_RULES) and os.path.exists(SUDOERS_FILE):
+        if subprocess.run(["/usr/bin/sudo", "-n", *load], capture_output=True).returncode == 0:
+            subprocess.run(["/usr/bin/sudo", "-n", PFCTL, "-E"], capture_output=True)  # pf мог быть выключен
+            return None
+    # С паролем: заново кладём правила в файл root (без пароля его не подменить),
+    # обновляем правило sudoers, если оно есть, включаем pf и грузим правила.
+    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+        f.write(pf_rules_text())
+    try:
+        cmd = (f"/bin/mkdir -p {os.path.dirname(PF_RULES)} && /usr/bin/install -m 0644 "
+               f"-o root -g wheel {shlex.quote(f.name)} {PF_RULES} && ")
+        if os.path.exists(SUDOERS_FILE):
+            cmd += sudoers_install_cmd() + " && "
+        cmd += f"{{ {PFCTL} -E 2>/dev/null; true; }} && {shlex.join(load)}"
+        return run_as_admin(cmd, "Sleep Tool хочет блокировать Claude, когда нет VPN.")
+    finally:
+        os.unlink(f.name)
+
+
+def block_claude_off():
+    return run_root([[PFCTL, "-a", PF_ANCHOR, "-F", "all"]],
+                    "Sleep Tool хочет выключить блокировку Claude без VPN.")
+
+
+def boot_id():
+    return subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"],
+                          capture_output=True, text=True).stdout.split(",")[0]
+
+
+def claude_route():
+    """Через какой интерфейс сейчас пошёл бы трафик к Claude."""
+    out = subprocess.run(["/sbin/route", "-n", "get", PROBE_IP], capture_output=True, text=True).stdout
+    m = re.search(r"interface:\s*(\S+)", out)
+    return m.group(1) if m else None
+
+
+def physical_interface():
+    """Основной интерфейс без VPN: en0 и т. п. из `scutil --nwi`."""
+    out = subprocess.run(["/usr/sbin/scutil", "--nwi"], capture_output=True, text=True).stdout
+    m = re.search(r"Network interfaces:(.*)", out)
+    for name in (m.group(1).split() if m else []):
+        if not name.startswith(("utun", "ipsec", "ppp", "lo")):
+            return name
+    return None
+
+
+def probe(iface=None):
+    """TCP-соединение с Claude: 'open', 'blocked' или текст ошибки. TLS не открываем."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(4)
+        if iface:
+            s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(iface))
+        try:
+            s.connect((PROBE_IP, 443))
+            return "open"
+        except (ConnectionRefusedError, PermissionError):
+            return "blocked"
+        except TimeoutError:
+            return "нет ответа"
+        except OSError as e:
+            return "blocked" if e.errno in (13, 65) else e.strerror  # EACCES, EHOSTUNREACH
+
+
+def run_block_test():
+    iface = physical_interface()
+    direct = probe(iface) if iface else None
+    route = claude_route()
+    via = probe() if route and route.startswith("utun") else None
+    lines = []
+    if direct is None:
+        lines.append("Напрямую: не нашёл Wi-Fi или кабель, проверить нельзя.")
+    elif direct == "blocked":
+        lines.append(f"✅ Напрямую через {iface}: заблокировано. Без VPN Claude не откроется.")
+    elif direct == "open":
+        lines.append(f"❌ Напрямую через {iface}: Claude доступен. Блокировка не работает.")
+    else:
+        lines.append(f"Напрямую через {iface}: {direct}.")
+    if via is None:
+        lines.append(f"VPN сейчас нет (трафик идёт через {route or '?'}), поэтому Claude недоступен.")
+    elif via == "open":
+        lines.append(f"✅ Через VPN ({route}): Claude доступен.")
+    else:
+        lines.append(f"⚠️ Через VPN ({route}): {'заблокировано' if via == 'blocked' else via}.")
+    ok = direct == "blocked"
+    log.info("block test: direct via %s = %s, via %s = %s", iface, direct, route, via)
+    return ("Блокировка работает" if ok else "Блокировка не сработала"), "\n\n".join(lines)
+
+
 # --- правило sudoers (чтобы не спрашивать пароль) -----------------------
 
-def install_sudoers():
+ROOT_COMMANDS = [
+    f"{PMSET} -a disablesleep 0", f"{PMSET} -a disablesleep 1",
+    f"{PFCTL} -E", f"{PFCTL} -a {PF_ANCHOR} -f {PF_RULES}", f"{PFCTL} -a {PF_ANCHOR} -F all",
+]
+
+
+def sudoers_install_cmd():
     user = getpass.getuser()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user):
-        return f"Странное имя пользователя: {user!r}"
-    rule = f"{user} ALL=(root) NOPASSWD: {PMSET} -a disablesleep 0, {PMSET} -a disablesleep 1"
-    cmd = (f"t=$(/usr/bin/mktemp) && echo '{rule}' > \"$t\" "
-           f"&& /usr/sbin/visudo -cqf \"$t\" "
-           f"&& /usr/bin/install -m 0440 -o root -g wheel \"$t\" {SUDOERS_FILE}; "
-           f"r=$?; /bin/rm -f \"$t\"; exit $r")
+        raise ValueError(f"Странное имя пользователя: {user!r}")
+    rule = f"{user} ALL=(root) NOPASSWD: " + ", ".join(ROOT_COMMANDS)
+    return (f"( t=$(/usr/bin/mktemp) && echo '{rule}' > \"$t\" "
+            f"&& /usr/sbin/visudo -cqf \"$t\" "
+            f"&& /usr/bin/install -m 0440 -o root -g wheel \"$t\" {SUDOERS_FILE}; "
+            f"r=$?; /bin/rm -f \"$t\"; exit $r )")
+
+
+def install_sudoers():
+    try:
+        cmd = sudoers_install_cmd()
+    except ValueError as e:
+        return str(e)
     return run_as_admin(cmd, "Sleep Tool хочет переключать сон без пароля.")
 
 
@@ -186,6 +337,8 @@ class SleepTool(NSObject):
         self.until = None   # time.time(), когда закончится сессия на время
         self.busy = False
         self.caff = None    # процесс caffeinate, пока включено «Не гасить экран»
+        self.block = bool(load_settings().get("block_claude"))
+        self.route = None   # интерфейс до Claude: utun* значит VPN
         self.img_on = load_icon(ICON_ON)
         self.img_off = load_icon(ICON_OFF)
 
@@ -195,6 +348,8 @@ class SleepTool(NSObject):
         self.build_menu()
         if load_settings().get("keep_display_on"):
             self.set_display(True)  # галочка переживает перезапуск
+        if self.block and load_settings().get("block_boot") != boot_id():
+            self.set_block(True)    # после перезагрузки правило файрвола надо поставить заново
         self.refresh()
 
         timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -232,6 +387,11 @@ class SleepTool(NSObject):
         self.display_item = self.add_item(menu, "Не гасить экран", "display:")
 
         menu.addItem_(NSMenuItem.separatorItem())
+        self.block_item = self.add_item(menu, "Claude только через VPN", "block:")
+        self.vpn_item = self.add_item(menu, "")  # серая строка: идёт ли Claude через VPN
+        self.test_item = self.add_item(menu, "Проверить блокировку", "testBlock:")
+
+        menu.addItem_(NSMenuItem.separatorItem())
         self.login_item = self.add_item(menu, "Запускать при входе", "login:")
         self.nopass_item = self.add_item(menu, "Не спрашивать пароль", "nopass:")
         menu.addItem_(NSMenuItem.separatorItem())
@@ -246,6 +406,11 @@ class SleepTool(NSObject):
             log.info("caffeinate exited with %s", self.caff.returncode)
             self.caff = None
             save_settings(keep_display_on=False)
+        if self.block:
+            route = claude_route()
+            if route != self.route:
+                log.info("claude route: %s -> %s", self.route, route)
+                self.route = route
         state = sleep_disabled()
         if not state:
             self.until = None  # сон разрешили (в том числе из терминала): сессия на время закончилась
@@ -268,6 +433,13 @@ class SleepTool(NSObject):
         self.status_item.setTitle_(status)
         self.toggle_item.setTitle_("Разрешить сон" if self.state else "Запретить сон")
         self.display_item.setState_(1 if self.caff else 0)
+        self.block_item.setState_(1 if self.block else 0)
+        self.vpn_item.setHidden_(not self.block)
+        self.test_item.setHidden_(not self.block)
+        if self.route and self.route.startswith("utun"):
+            self.vpn_item.setTitle_(f"Claude идёт через VPN ({self.route})")
+        else:
+            self.vpn_item.setTitle_("Нет VPN: Claude заблокирован")
         self.login_item.setState_(1 if login_item_enabled() else 0)
         self.nopass_item.setState_(1 if os.path.exists(SUDOERS_FILE) else 0)
 
@@ -340,6 +512,39 @@ class SleepTool(NSObject):
     def display_(self, _sender):
         self.set_display(not self.caff)
         self.update_menu()
+
+    # Claude только через VPN
+
+    @objc.python_method
+    def set_block(self, on):
+        err = block_claude_on() if on else block_claude_off()
+        log.info("block claude=%s -> %s", on, err or "ok")
+        if err is None:
+            self.block = on
+            self.route = claude_route() if on else None
+            save_settings(block_claude=on, block_boot=boot_id() if on else None)
+        elif err != CANCELLED:
+            self.alert("Не получилось " + ("включить" if on else "выключить") + " блокировку", err)
+
+    def block_(self, _sender):
+        self.set_block(not self.block)
+        self.update_menu()
+
+    def testBlock_(self, _sender):
+        if self.test_item.title() == "Проверяю…":
+            return
+        self.test_item.setTitle_("Проверяю…")
+
+        def work():
+            result = run_block_test()
+            AppHelper.callAfter(self.test_done, *result)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    @objc.python_method
+    def test_done(self, title, message):
+        self.test_item.setTitle_("Проверить блокировку")
+        self.alert(title, message)
 
     # Настройки
 

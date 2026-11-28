@@ -621,7 +621,11 @@ class SleepTool(NSObject):
     @objc.python_method
     def watch_vpn(self):
         b = self.block
-        self.tunnel = vpn_tunnel(b["id"]) if b.get("mode") == "vpn" else None
+        tunnel = vpn_tunnel(b["id"]) if b.get("mode") == "vpn" else None
+        if tunnel != self.tunnel and b.get("mode") == "vpn":
+            log.info("%s: %s", b["name"], f"подключён, {tunnel[0]} {tunnel[1]}" if tunnel
+                     else "отключился, Claude заблокирован")
+        self.tunnel = tunnel
         route = claude_route()
         if self.tunnel and self.tunnel[1] == b["addr"] and route != self.tunnel[0] \
                 and self.pinned != self.tunnel[0]:

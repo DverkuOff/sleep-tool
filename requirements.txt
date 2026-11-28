@@ -1,1 +1,2 @@
 pyobjc-framework-Cocoa>=10
+pyobjc-framework-SystemConfiguration>=10

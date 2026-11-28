@@ -10,8 +10,10 @@ import math
 import os
 import plistlib
 import re
+import select
 import shlex
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,9 +31,18 @@ from AppKit import (
     NSMenuItem,
     NSStatusBar,
     NSVariableStatusItemLength,
+    NSWorkspace,
+    NSWorkspaceDidWakeNotification,
 )
-from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
+from CoreFoundation import CFRunLoopAddSource, CFRunLoopGetMain, kCFRunLoopCommonModes
+from Foundation import NSDate, NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 from PyObjCTools import AppHelper
+from SystemConfiguration import (
+    SCDynamicStoreCopyValue,
+    SCDynamicStoreCreate,
+    SCDynamicStoreCreateRunLoopSource,
+    SCDynamicStoreSetNotificationKeys,
+)
 
 HERE = Path(__file__).resolve().parent
 ICON_ON = str(HERE / "icons" / "on.pdf")
@@ -58,7 +69,9 @@ LOG_FILE = Path.home() / "Library" / "Logs" / "sleep-tool.log"
 logging.basicConfig(filename=LOG_FILE, level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("sleep-tool")
 
-POLL_SECONDS = 2
+# pmset пишет флаг сюда (SystemPowerSettings → SleepDisabled), каждый раз заменяя файл
+PM_PREFS = "/Library/Preferences/com.apple.PowerManagement.plist"
+NET_SETTLE = 0.3  # секунды: пачку событий (сеть, файл питания) обрабатываем один раз
 DURATIONS = [
     ("15 минут", 15 * 60),
     ("30 минут", 30 * 60),
@@ -73,6 +86,13 @@ CANCELLED = "cancelled"
 # --- pmset ---------------------------------------------------------------
 
 def sleep_disabled() -> bool:
+    # Быстрый путь: флаг лежит в файле настроек питания, читаем его без запуска pmset.
+    try:
+        v = plistlib.loads(Path(PM_PREFS).read_bytes()).get("SystemPowerSettings", {}).get("SleepDisabled")
+        if isinstance(v, bool):
+            return v
+    except (OSError, plistlib.InvalidFileException, AttributeError):
+        pass
     out = subprocess.run([PMSET, "-g"], capture_output=True, text=True).stdout
     m = re.search(r"^\s*SleepDisabled\s+(\d)", out, re.MULTILINE)
     return bool(m and m.group(1) == "1")
@@ -251,14 +271,13 @@ def vpn_services():
 
 
 def vpn_tunnel(sid):
-    """(интерфейс, адрес) туннеля подключённого VPN или None."""
-    out = subprocess.run(["/usr/sbin/scutil", "--nc", "status", sid],
-                         capture_output=True, text=True).stdout
-    if not out.startswith("Connected"):
+    """(интерфейс, адрес) туннеля подключённого VPN или None. Читает SCDynamicStore:
+    ключ State:/Network/Service/<id>/IPv4 есть, только пока VPN подключён."""
+    store = SCDynamicStoreCreate(None, "sleep-tool", None, None)
+    v = SCDynamicStoreCopyValue(store, f"State:/Network/Service/{sid}/IPv4")
+    if not v or not v.get("InterfaceName") or not v.get("Addresses"):
         return None
-    iface = re.search(r"InterfaceName : (utun\d+)", out)
-    addr = re.search(r"IPv4 : <dictionary> \{\s*Addresses : <array> \{\s*0 : (\S+)", out)
-    return (iface.group(1), addr.group(1)) if iface and addr else None
+    return str(v["InterfaceName"]), str(v["Addresses"][0])
 
 
 def tunnel_interfaces():
@@ -333,6 +352,70 @@ def run_block_test(mode):
     lines.append(f"Сейчас Claude идёт через {route or '?'}.")
     log.info("block test (%s): %s", want or "any", " | ".join(lines))
     return ("Блокировка работает" if ok else "Блокировка не сработала"), "\n\n".join(lines)
+
+
+# --- события системы вместо опроса --------------------------------------
+
+def watch_file(path, callback):
+    """Фоновый поток: callback(), когда файл path изменился. kqueue следит за папкой
+    (файл заменяют целиком, через переименование) и за самим файлом."""
+    def sig():
+        try:
+            st = os.stat(path)
+            return st.st_ino, st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+
+    def run():
+        kq = select.kqueue()
+        evtonly = getattr(os, "O_EVTONLY", 0x8000)
+        dfd = os.open(os.path.dirname(path), evtonly)
+        kq.control([select.kevent(dfd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                  select.KQ_NOTE_WRITE)], 0)
+        ffd, last = None, None
+        while True:
+            now = sig()
+            if now and (last is None or now[0] != last[0]):  # новый файл: следим за ним
+                if ffd is not None:
+                    os.close(ffd)
+                try:
+                    ffd = os.open(path, evtonly)
+                    kq.control([select.kevent(
+                        ffd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                        select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_ATTRIB
+                        | select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME)], 0)
+                except OSError:
+                    ffd = None
+            if last is not None and now != last:
+                callback()
+            last = now
+            kq.control(None, 8)  # спим, пока ядро не сообщит об изменении
+
+    threading.Thread(target=run, daemon=True, name=f"watch {path}").start()
+
+
+RTM_ADD, RTM_DELETE, RTM_CHANGE, RTM_NEWADDR, RTM_DELADDR = 1, 2, 3, 0xC, 0xD
+RTF_LLINFO, RTF_WASCLONED = 0x400, 0x20000
+
+
+def watch_routes(callback):
+    """Фоновый поток: callback(), когда в таблице маршрутов что-то добавили, убрали
+    или поменяли адрес интерфейса. Клоны маршрутов и ARP пропускаем: это шум."""
+    def run():
+        s = socket.socket(socket.AF_ROUTE, socket.SOCK_RAW, 0)
+        while True:
+            m = s.recv(8192)
+            if len(m) < 12:
+                continue
+            kind = m[3]
+            if kind in (RTM_ADD, RTM_DELETE, RTM_CHANGE):
+                if struct.unpack_from("i", m, 8)[0] & (RTF_LLINFO | RTF_WASCLONED):
+                    continue
+            elif kind not in (RTM_NEWADDR, RTM_DELADDR):
+                continue
+            callback()
+
+    threading.Thread(target=run, daemon=True, name="watch routes").start()
 
 
 # --- правило sudoers (чтобы не спрашивать пароль) -----------------------
@@ -440,6 +523,9 @@ class SleepTool(NSObject):
         self.route = None   # интерфейс, через который сейчас идёт трафик к Claude
         self.tunnel = None  # (интерфейс, адрес) выбранного VPN, если он подключён
         self.pinned = None  # интерфейс, к которому прибит маршрут до Claude
+        self.net_pending = False
+        self.power_pending = False
+        self.expiry = None  # NSTimer на конец сессии «на время»
         self.img_on = load_icon(ICON_ON)
         self.img_off = load_icon(ICON_OFF)
 
@@ -451,11 +537,20 @@ class SleepTool(NSObject):
             self.set_display(True)  # галочка переживает перезапуск
         if self.block and settings.get("block_boot") != boot_id():
             self.set_block(self.block, reboot=True)  # после перезагрузки правило надо поставить заново
+        if self.block:
+            self.watch_vpn()
         self.refresh()
 
-        timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
-            POLL_SECONDS, self, "tick:", None, True)
-        NSRunLoop.currentRunLoop().addTimer_forMode_(timer, NSRunLoopCommonModes)
+        # Опроса нет: система сама сообщает об изменениях.
+        watch_file(PM_PREFS, lambda: AppHelper.callAfter(self.power_changed))  # pmset, в том числе из терминала
+        watch_routes(lambda: AppHelper.callAfter(self.network_changed))       # маршруты и адреса
+        self.sc_store = SCDynamicStoreCreate(None, "sleep-tool", self.sc_changed, None)
+        SCDynamicStoreSetNotificationKeys(self.sc_store, ["State:/Network/Global/IPv4"],
+                                          ["State:/Network/Service/.*/IPv4"])  # VPN подключился и отключился
+        CFRunLoopAddSource(CFRunLoopGetMain(),
+                           SCDynamicStoreCreateRunLoopSource(None, self.sc_store, 0), kCFRunLoopCommonModes)
+        NSWorkspace.sharedWorkspace().notificationCenter().addObserver_selector_name_object_(
+            self, "didWake:", NSWorkspaceDidWakeNotification, None)
         log.info("started, sleep disabled: %s", self.state)
         AppHelper.callLater(2, self.log_placement)
 
@@ -506,15 +601,10 @@ class SleepTool(NSObject):
 
     @objc.python_method
     def refresh(self):
-        if self.caff and self.caff.poll() is not None:  # caffeinate убили снаружи
-            log.info("caffeinate exited with %s", self.caff.returncode)
-            self.caff = None
-            save_settings(keep_display_on=False)
-        if self.block:
-            self.watch_vpn()
         state = sleep_disabled()
-        if not state:
+        if not state and self.until:
             self.until = None  # сон разрешили (в том числе из терминала): сессия на время закончилась
+            self.schedule_expiry()
         if state != self.state:
             self.state = state
             self.item.button().setImage_(self.img_on if state else self.img_off)
@@ -550,14 +640,67 @@ class SleepTool(NSObject):
         elif not self.busy:
             self.refresh()
 
-    def tick_(self, _timer):
-        if self.busy:
-            return
-        if self.state and self.until and time.time() >= self.until:
-            self.until = None  # если диалог пароля отменят, не спрашиваем снова каждые 2 секунды
-            self.apply(False)
-            return
+    # События системы
+
+    @objc.python_method
+    def power_changed(self):
+        # Замена файла даёт несколько событий подряд: смотрим один раз, когда успокоится.
+        if not self.power_pending:
+            self.power_pending = True
+            AppHelper.callLater(NET_SETTLE, self.power_settled)
+
+    @objc.python_method
+    def power_settled(self):
+        self.power_pending = False
+        if not self.busy:
+            self.refresh()
+
+    @objc.python_method
+    def sc_changed(self, _store, _keys, _info):
+        self.network_changed()
+
+    @objc.python_method
+    def network_changed(self):
+        # Сеть шлёт события пачками: ждём, пока успокоится, и смотрим один раз.
+        if self.block and not self.net_pending:
+            self.net_pending = True
+            AppHelper.callLater(NET_SETTLE, self.network_settled)
+
+    @objc.python_method
+    def network_settled(self):
+        self.net_pending = False
+        if self.block:
+            self.watch_vpn()
+            self.update_menu()
+
+    def didWake_(self, _note):
+        self.expire_if_due()
         self.refresh()
+        self.network_changed()
+
+    @objc.python_method
+    def schedule_expiry(self):
+        if self.expiry:
+            self.expiry.invalidate()
+            self.expiry = None
+        if self.state and self.until:
+            self.expiry = NSTimer.alloc().initWithFireDate_interval_target_selector_userInfo_repeats_(
+                NSDate.dateWithTimeIntervalSince1970_(self.until), 0, self, "expire:", None, False)
+            NSRunLoop.currentRunLoop().addTimer_forMode_(self.expiry, NSRunLoopCommonModes)
+
+    def expire_(self, _timer):
+        self.expiry = None
+        self.expire_if_due()
+
+    @objc.python_method
+    def expire_if_due(self):
+        if self.busy or not (self.state and self.until):
+            return
+        if time.time() >= self.until - 1:
+            self.until = None  # если диалог пароля отменят, не спрашиваем снова
+            self.apply(False)
+        else:
+            self.schedule_expiry()
 
     # Переключение
 
@@ -583,6 +726,7 @@ class SleepTool(NSObject):
         elif err != CANCELLED:
             self.alert("Не получилось переключить сон", err)
         self.refresh()
+        self.schedule_expiry()
 
     def toggle_(self, _sender):
         self.apply(not self.state)
@@ -591,6 +735,7 @@ class SleepTool(NSObject):
         until = time.time() + sender.tag()
         if self.state:
             self.until = until  # сон уже запрещён, просто ставим таймер
+            self.schedule_expiry()
             self.update_menu()
         else:
             self.apply(True, until)
@@ -605,12 +750,23 @@ class SleepTool(NSObject):
             except OSError as e:
                 self.alert("Не получилось запустить caffeinate", str(e))
                 return
+            proc = self.caff
+            threading.Thread(target=lambda: (proc.wait(), AppHelper.callAfter(self.caff_exited, proc)),
+                             daemon=True).start()
         elif not on and self.caff:
-            self.caff.terminate()
-            self.caff.wait()
-            self.caff = None
+            proc, self.caff = self.caff, None
+            proc.terminate()
         log.info("keep display on: %s", on)
         save_settings(keep_display_on=on)
+
+    @objc.python_method
+    def caff_exited(self, proc):
+        if proc is not self.caff:
+            return  # это мы его выключили
+        log.info("caffeinate exited with %s", proc.returncode)  # убили снаружи
+        self.caff = None
+        save_settings(keep_display_on=False)
+        self.update_menu()
 
     def display_(self, _sender):
         self.set_display(not self.caff)

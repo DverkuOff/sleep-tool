@@ -69,7 +69,8 @@ LOG_FILE = Path.home() / "Library" / "Logs" / "sleep-tool.log"
 logging.basicConfig(filename=LOG_FILE, level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("sleep-tool")
 
-# pmset пишет флаг сюда (SystemPowerSettings → SleepDisabled), каждый раз заменяя файл
+# Сюда система записывает флаг (SystemPowerSettings → SleepDisabled), заменяя файл целиком.
+# Пишет с задержкой 6–9 с после pmset, поэтому файл служит только сигналом «что-то поменялось».
 PM_PREFS = "/Library/Preferences/com.apple.PowerManagement.plist"
 NET_SETTLE = 0.3  # секунды: пачку событий (сеть, файл питания) обрабатываем один раз
 DURATIONS = [
@@ -86,13 +87,8 @@ CANCELLED = "cancelled"
 # --- pmset ---------------------------------------------------------------
 
 def sleep_disabled() -> bool:
-    # Быстрый путь: флаг лежит в файле настроек питания, читаем его без запуска pmset.
-    try:
-        v = plistlib.loads(Path(PM_PREFS).read_bytes()).get("SystemPowerSettings", {}).get("SleepDisabled")
-        if isinstance(v, bool):
-            return v
-    except (OSError, plistlib.InvalidFileException, AttributeError):
-        pass
+    # Только pmset -g: файл настроек система дописывает через 6–9 секунд после pmset,
+    # и сразу после переключения в нём ещё старое значение. Вызывается только по событиям.
     out = subprocess.run([PMSET, "-g"], capture_output=True, text=True).stdout
     m = re.search(r"^\s*SleepDisabled\s+(\d)", out, re.MULTILINE)
     return bool(m and m.group(1) == "1")
